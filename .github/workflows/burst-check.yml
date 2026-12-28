@@ -1,0 +1,175 @@
+name: burst-check
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: target ipv4
+        required: true
+        default: "152.53.161.11"
+      sni:
+        description: tls sni
+        required: true
+        default: "sozu-mainnet.hermes-stakepool.de"
+      hosthdr:
+        description: http host
+        required: true
+        default: "sozu-mainnet.hermes-stakepool.de"
+      port:
+        description: tcp port
+        required: true
+        default: "7373"
+      path:
+        description: http path
+        required: true
+        default: "/api/version"
+      cases:
+        description: json list of case objects {tag,n}
+        required: true
+      par:
+        description: max parallel jobs
+        required: false
+        default: "4"
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.par) }}
+      matrix:
+        case: ${{ fromJSON(inputs.cases) }}
+    steps:
+      - name: check
+        env:
+          T_HOST: ${{ inputs.host }}
+          T_SNI: ${{ inputs.sni }}
+          T_HDR: ${{ inputs.hosthdr }}
+          T_PORT: ${{ inputs.port }}
+          T_PATH: ${{ inputs.path }}
+          T_CASE: ${{ toJSON(matrix.case) }}
+        run: |
+          set -e
+          echo "RUNNER_EGRESS_IP=$(curl -s -m 10 https://api.ipify.org || echo unknown)"
+          echo "RUNNER_TIME_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          python3 - <<'PY'
+          import base64, json, os, socket, ssl, threading, time, random, string, datetime
+
+          HOST = os.environ["T_HOST"]; SNI = os.environ["T_SNI"]; HDR = os.environ["T_HDR"]
+          PORT = int(os.environ["T_PORT"]); PATHX = os.environ["T_PATH"]
+          C = json.loads(os.environ["T_CASE"])
+          TAG = C.get("tag", "x"); N = int(C.get("n", 8))
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          USERS = ["opsprobe", "monitor", "staging", "healthcheck", "statuspage", "watchtower", "dashboard", "metrics", "relaycheck", "uptimeops", "nodeops", "validators"]
+
+          def now_iso():
+              return datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+          def open_conn(timeout=12):
+              ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+              ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+              raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+              raw.settimeout(timeout)
+              raw.connect((HOST, PORT))
+              s = ctx.wrap_socket(raw, server_hostname=SNI)
+              s.settimeout(timeout)
+              return s
+
+          def read_reply(s):
+              data = b""; err = ""
+              try:
+                  while True:
+                      c = s.recv(65536)
+                      if not c: break
+                      data += c
+                      if len(data) > 131072: break
+              except socket.timeout:
+                  err = "timeout"
+              except Exception as e:
+                  err = type(e).__name__
+              head = data.partition(b"\r\n\r\n")[0].decode("latin1", "replace")
+              lines = head.split("\r\n"); parts = lines[0].split(" ")
+              code = parts[1] if len(parts) > 1 else (lines[0][:40] or "EOF")
+              ra = ""
+              for ln in lines[1:]:
+                  if ln.lower().startswith("retry-after:"):
+                      ra = ln.split(":", 1)[1].strip()
+              return code, ra, err
+
+          def unauth():
+              t0 = time.time()
+              try:
+                  s = open_conn()
+                  s.sendall(("GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + "\r\nUser-Agent: " + UA + "\r\nAccept: */*\r\nConnection: close\r\n\r\n").encode())
+                  code, ra, err = read_reply(s)
+                  try: s.close()
+                  except Exception: pass
+                  return {"code": code, "ra": ra, "err": err, "dt_ms": round((time.time() - t0) * 1000, 1)}
+              except Exception as e:
+                  return {"code": "CONNERR", "ra": "", "err": type(e).__name__ + ":" + str(e)[:100], "dt_ms": round((time.time() - t0) * 1000, 1)}
+
+          out = {"tag": TAG, "n": N, "host": HOST, "time_utc": now_iso()}
+          pre = unauth()
+          out["pre"] = pre
+          if pre.get("code") != "401":
+              out["skipped"] = True
+              print("PROBE " + json.dumps(out), flush=True)
+              raise SystemExit(0)
+
+          # pre-open N TLS connections in parallel (handshake outside the barrier)
+          conns = [None] * N; oerr = [None] * N
+          def opener(i):
+              try:
+                  conns[i] = open_conn()
+              except Exception as e:
+                  oerr[i] = type(e).__name__ + ":" + str(e)[:80]
+          t_op0 = time.time()
+          ths = [threading.Thread(target=opener, args=(i,)) for i in range(N)]
+          for t in ths: t.start()
+          for t in ths: t.join()
+          out["open_ms"] = round((time.time() - t_op0) * 1000, 1)
+          opened = [i for i in range(N) if conns[i] is not None]
+          out["nopen"] = len(opened)
+          out["open_err"] = [e for e in oerr if e]
+          res = [None] * N
+          if opened:
+              barrier = threading.Barrier(len(opened))
+              rnd = random.Random(os.urandom(16))
+              alphabet = string.ascii_letters + string.digits
+              reqs = {}
+              for i in opened:
+                  user = USERS[i % len(USERS)]
+                  pw = "".join(rnd.choice(alphabet) for _ in range(14))
+                  tok = base64.b64encode((user + ":" + pw).encode()).decode()
+                  reqs[i] = ("GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + ":" + str(PORT) + "\r\nUser-Agent: " + UA +
+                             "\r\nAccept: */*\r\nAccept-Language: en-US,en;q=0.9\r\nAuthorization: Basic " + tok + "\r\nConnection: close\r\n\r\n").encode()
+              def w(i):
+                  s = conns[i]
+                  barrier.wait()
+                  t0 = time.time()
+                  try:
+                      s.sendall(reqs[i])
+                      code, ra, err = read_reply(s)
+                      res[i] = {"i": i, "code": code, "ra": ra, "err": err, "dt_ms": round((time.time() - t0) * 1000, 1)}
+                  except Exception as e:
+                      res[i] = {"i": i, "code": "ERR", "ra": "", "err": type(e).__name__ + ":" + str(e)[:80], "dt_ms": round((time.time() - t0) * 1000, 1)}
+                  try: s.close()
+                  except Exception: pass
+              t_b0 = time.time()
+              ths2 = [threading.Thread(target=w, args=(i,)) for i in opened]
+              for t in ths2: t.start()
+              for t in ths2: t.join()
+              out["burst_ms"] = round((time.time() - t_b0) * 1000, 1)
+          else:
+              out["burst_ms"] = 0
+          codes = [r.get("code") for r in res if r]
+          out["res"] = res
+          out["n401"] = codes.count("401")
+          out["n429"] = codes.count("429")
+          out["n_other"] = len(codes) - out["n401"] - out["n429"]
+          out["ra_set"] = sorted(set(str(r.get("ra")) for r in res if r and r.get("code") == "429"))
+          out["err_set"] = sorted(set(str(r.get("err")) for r in res if r and r.get("err")))
+          time.sleep(0.6)
+          out["post"] = unauth()
+          out["done_utc"] = now_iso()
+          print("PROBE " + json.dumps(out), flush=True)
+          PY
