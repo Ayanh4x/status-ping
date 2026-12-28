@@ -23,7 +23,7 @@ on:
         required: true
         default: "/api/version"
       cases:
-        description: json list of {tag, mode, n, lens or pwlen, delay_ms, minimal, hold_s}
+        description: json list of case objects
         required: true
       par:
         description: max parallel jobs
@@ -57,10 +57,7 @@ jobs:
           PORT = int(os.environ["T_PORT"]); PATHX = os.environ["T_PATH"]
           C = json.loads(os.environ["T_CASE"])
           TAG = C.get("tag", ""); MODE = C.get("mode", "burst")
-          N = int(C.get("n", 8))
-          DELAY = float(C.get("delay_ms", 0)) / 1000.0
           MINIMAL = bool(C.get("minimal", False))
-          LENS = C.get("lens") or [int(C.get("pwlen", 12))] * N
           UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
           def open_conn():
@@ -92,119 +89,137 @@ jobs:
               for ln in hl[1:]:
                   if ln.lower().startswith("retry-after:"):
                       ra = ln.split(":", 1)[1].strip()
-              return code, ra, body[:80].decode("utf-8", "replace"), data
+              return code, ra, body[:60].decode("utf-8", "replace")
 
-          def noauth_once(pw=None, minimal=False):
-              s = open_conn()
+          def req(pw, minimal=False):
+              try:
+                  s = open_conn()
+              except Exception as e:
+                  return "ERR", type(e).__name__ + ":" + str(e)[:80]
               if pw is None:
-                  req = "GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + "\r\nConnection: close\r\n\r\n"
+                  r = "GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + "\r\nConnection: close\r\n\r\n"
               else:
                   tok = base64.b64encode(("admin:" + pw).encode()).decode()
-                  req = ("GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + ":" + str(PORT) + "\r\nAuthorization: Basic " + tok + "\r\nConnection: close\r\n\r\n")
-              s.sendall(req.encode())
-              code, ra, body, _ = read_reply(s)
-              try: s.close()
-              except Exception: pass
-              return code, ra, body
+                  if minimal:
+                      r = "GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + "\r\nAuthorization: Basic " + tok + "\r\nConnection: close\r\n\r\n"
+                  else:
+                      r = ("GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + ":" + str(PORT) + "\r\nUser-Agent: " + UA + "\r\nAccept: */*\r\nAuthorization: Basic " + tok + "\r\nConnection: close\r\n\r\n")
+              try:
+                  t0 = time.time()
+                  s.sendall(r.encode())
+                  code, ra, body = read_reply(s)
+                  dt = round((time.time() - t0) * 1000, 1)
+                  s.close()
+                  return code, ra, dt
+              except Exception as e:
+                  try: s.close()
+                  except Exception: pass
+                  return "ERR", type(e).__name__ + ":" + str(e)[:80]
 
-          def randpw(n, rnd):
+          def randpw(n):
+              rnd = random.Random(os.urandom(16))
               return "".join(rnd.choice(string.ascii_letters) for _ in range(n))
 
+          def burst(lens, delay_ms=0, minimal=False):
+              n = len(lens)
+              conns = [None] * n
+              for i in range(n):
+                  try:
+                      conns[i] = open_conn()
+                  except Exception:
+                      conns[i] = None
+              if delay_ms > 0:
+                  time.sleep(delay_ms / 1000.0)
+              res = [None] * n
+              barrier = threading.Barrier(n)
+              def w(i):
+                  s = conns[i]
+                  if s is None:
+                      res[i] = {"i": i, "code": "CONNERR"}; barrier.wait(); return
+                  pw = randpw(lens[i]); tok = base64.b64encode(("admin:" + pw).encode()).decode()
+                  if minimal:
+                      r = "GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + "\r\nAuthorization: Basic " + tok + "\r\nConnection: close\r\n\r\n"
+                  else:
+                      r = ("GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + ":" + str(PORT) + "\r\nUser-Agent: " + UA + "\r\nAccept: */*\r\nAuthorization: Basic " + tok + "\r\nConnection: close\r\n\r\n")
+                  barrier.wait()
+                  t0 = time.time()
+                  try:
+                      s.sendall(r.encode())
+                      code, ra, body = read_reply(s)
+                      res[i] = {"i": i, "code": code, "ra": ra, "dt_ms": round((time.time() - t0) * 1000, 1), "pwlen": lens[i]}
+                  except Exception as e:
+                      res[i] = {"i": i, "code": "ERR", "err": type(e).__name__ + ":" + str(e)[:80], "pwlen": lens[i]}
+                  try: s.close()
+                  except Exception: pass
+              ths = [threading.Thread(target=w, args=(i,)) for i in range(n)]
+              for t in ths: t.start()
+              for t in ths: t.join()
+              codes = [x.get("code") for x in res if x]
+              return {"n": n, "codes": codes, "n401": codes.count("401"), "n429": codes.count("429"),
+                      "ra_set": sorted(set(x.get("ra", "") for x in res if x and x.get("code") == "429")),
+                      "res": res}
+
+          out = {"tag": TAG, "mode": MODE, "host": HOST}
+
           if MODE == "slowtls":
-              rnd = random.Random(os.urandom(16))
-              kind = C.get("kind", "tcp")      # tcp | partial
-              hold = float(C.get("hold_s", 135))
-              log = {"tag": TAG, "mode": MODE, "kind": kind, "hold_s": hold}
-              p = noauth_once(); log["pre"] = p[0]
+              kind = C.get("kind", "tcp"); hold = float(C.get("hold_s", 135)); nslow = int(C.get("nslow", 1))
+              out["pre"] = req(None)[0]
               tries = []
               for i in range(3):
-                  c, ra, _ = noauth_once(pw=randpw(12, rnd))
+                  c, ra, dt = req(randpw(12))
                   tries.append([c, ra])
                   if c in ("429", "200"):
                       break
-              log["burn"] = tries
-              p = noauth_once(); log["post_burn"] = [p[0], p[1]]
-              # slow connection: TCP connect, never complete TLS handshake
-              raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-              raw.settimeout(10)
-              raw.connect((HOST, PORT))
-              if kind == "partial":
-                  # TLS record header claiming 200 bytes of handshake, send only 10
-                  raw.sendall(bytes([0x16, 0x03, 0x01, 0x00, 0xc8]) + os.urandom(10))
+              out["burn"] = tries
+              out["post_burn"] = list(req(None)[:2])
+              raws = []
+              for i in range(nslow):
+                  raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                  raw.settimeout(10)
+                  raw.connect((HOST, PORT))
+                  if kind == "partial":
+                      raw.sendall(bytes([0x16, 0x03, 0x01, 0x00, 0xc8]) + os.urandom(10))
+                  raws.append(raw)
               t0 = time.time()
-              print("SLOW_OPEN " + json.dumps(log), flush=True)
+              print("SLOW_OPEN " + json.dumps(out), flush=True)
               time.sleep(hold)
               tslow = time.time() - t0
-              try: raw.close()
-              except Exception: pass
-              p = noauth_once(); log["after_slow"] = [p[0], p[1], round(tslow, 1)]
+              for raw in raws:
+                  try: raw.close()
+                  except Exception: pass
+              out["after_slow"] = list(req(None)[:2]) + [round(tslow, 1)]
               time.sleep(2)
-              p = noauth_once(); log["after_slow2"] = [p[0], p[1]]
-              print("SLOW_DONE " + json.dumps(log), flush=True)
+              out["after_slow2"] = list(req(None)[:2])
+              print("SLOW_DONE " + json.dumps(out), flush=True)
               raise SystemExit(0)
 
-          # ---- burst mode ----
-          pre = {"code": "ERR"}
-          try:
-              c0, ra0, b0, _ = (lambda s: (None,)) if False else (None, None, None, None)
-              s0 = open_conn()
-              s0.sendall(("GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + "\r\nConnection: close\r\n\r\n").encode())
-              c0, ra0, b0, _ = read_reply(s0)
-              pre = {"code": c0, "ra": ra0}
-              s0.close()
-          except Exception as e:
-              pre = {"code": "ERR", "err": type(e).__name__ + ":" + str(e)[:100]}
-          print("PRECHECK " + json.dumps({"tag": TAG, "pre": pre}), flush=True)
-          if pre.get("code") not in ("401",):
-              print("PROBE " + json.dumps({"tag": TAG, "skipped": True, "pre": pre}), flush=True)
+          # pre-check (no auth, zero cost): 401 = fresh bucket, 429 = already blocked
+          pc = req(None)
+          out["pre"] = pc[0] if len(pc) == 2 else pc[0]
+          if out["pre"] != "401":
+              out["skipped"] = True
+              print("PROBE " + json.dumps(out), flush=True)
               raise SystemExit(0)
 
-          conns = [None] * N
-          for i in range(N):
-              try:
-                  conns[i] = open_conn()
-              except Exception as e:
-                  conns[i] = None
-          if DELAY > 0:
-              time.sleep(DELAY)
+          if MODE == "burnburst":
+              seq = []
+              for i in range(3):
+                  c, ra, dt = req(randpw(12))
+                  seq.append([c, ra, dt])
+                  if c in ("429", "200"):
+                      break
+              out["seq3"] = seq
+              out["post_seq"] = list(req(None)[:2])
+              lens = C.get("lens") or [12] * int(C.get("n", 8))
+              out["burst"] = burst(lens)
+          elif MODE == "double":
+              lens = C.get("lens") or [12] * int(C.get("n", 8))
+              out["w1"] = burst(lens)
+              time.sleep(0.2)
+              out["w2"] = burst(lens)
+          else:
+              lens = C.get("lens") or [12] * int(C.get("n", 8))
+              out["burst"] = burst(lens, float(C.get("delay_ms", 0)), MINIMAL)
 
-          res = [None] * N
-          barrier = threading.Barrier(N)
-
-          def worker(i):
-              s = conns[i]
-              if s is None:
-                  res[i] = {"i": i, "code": "CONNERR"}
-                  barrier.wait()
-                  return
-              rnd = random.Random(os.urandom(16))
-              pw = "".join(rnd.choice(string.ascii_letters) for _ in range(LENS[i]))
-              tok = base64.b64encode(("admin:" + pw).encode()).decode()
-              if MINIMAL:
-                  req = ("GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + "\r\nAuthorization: Basic " + tok + "\r\nConnection: close\r\n\r\n")
-              else:
-                  req = ("GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + ":" + str(PORT) + "\r\nUser-Agent: " + UA + "\r\nAccept: */*\r\nAuthorization: Basic " + tok + "\r\nConnection: close\r\n\r\n")
-              barrier.wait()
-              t0 = time.time()
-              try:
-                  s.sendall(req.encode())
-                  code, ra, body, _ = read_reply(s)
-                  res[i] = {"i": i, "code": code, "ra": ra, "dt_ms": round((time.time() - t0) * 1000, 1), "pwlen": LENS[i]}
-              except Exception as e:
-                  res[i] = {"i": i, "code": "ERR", "err": type(e).__name__ + ":" + str(e)[:100], "pwlen": LENS[i]}
-              try:
-                  s.close()
-              except Exception:
-                  pass
-
-          ths = [threading.Thread(target=worker, args=(i,)) for i in range(N)]
-          for t in ths: t.start()
-          for t in ths: t.join()
-          codes = [r.get("code") for r in res if r]
-          summary = {"tag": TAG, "n": N, "lens0": LENS[0], "delay_ms": C.get("delay_ms", 0), "minimal": MINIMAL,
-                     "pre": pre.get("code"), "codes": codes,
-                     "n401": codes.count("401"), "n429": codes.count("429"),
-                     "ra_set": sorted(set(r.get("ra", "") for r in res if r and r.get("code") == "429")),
-                     "res": res}
-          print("PROBE " + json.dumps(summary), flush=True)
+          print("PROBE " + json.dumps(out), flush=True)
           PY
