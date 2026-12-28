@@ -150,8 +150,11 @@ jobs:
               for i in opened:
                   u, pw = creds[i]
                   tok = base64.b64encode((u + ":" + pw).encode()).decode()
-                  reqs[i] = ("GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + ":" + str(PORT) + "\r\nUser-Agent: " + UA +
-                             "\r\nAccept: */*\r\nAccept-Language: en-US,en;q=0.9\r\nAuthorization: Basic " + tok + "\r\nConnection: close\r\n\r\n").encode()
+                  if C.get("minimal"):
+                      reqs[i] = ("GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + "\r\nAuthorization: Basic " + tok + "\r\nConnection: close\r\n\r\n").encode()
+                  else:
+                      reqs[i] = ("GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + ":" + str(PORT) + "\r\nUser-Agent: " + UA +
+                                 "\r\nAccept: */*\r\nAccept-Language: en-US,en;q=0.9\r\nAuthorization: Basic " + tok + "\r\nConnection: close\r\n\r\n").encode()
               def w(i):
                   s = conns[i]
                   barrier.wait()
