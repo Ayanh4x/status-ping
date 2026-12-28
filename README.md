@@ -1,0 +1,2 @@
+# status-ping
+uptime check
