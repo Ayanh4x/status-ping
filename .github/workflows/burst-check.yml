@@ -57,7 +57,7 @@ jobs:
           HOST = os.environ["T_HOST"]; SNI = os.environ["T_SNI"]; HDR = os.environ["T_HDR"]
           PORT = int(os.environ["T_PORT"]); PATHX = os.environ["T_PATH"]
           C = json.loads(os.environ["T_CASE"])
-          TAG = C.get("tag", "x"); N = int(C.get("n", 8))
+          TAG = C.get("tag", "x"); N = int(C.get("n", 8)); PWLEN = int(C.get("pwlen", 14))
           UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
           USERS = ["opsprobe", "monitor", "staging", "healthcheck", "statuspage", "watchtower", "dashboard", "metrics", "relaycheck", "uptimeops", "nodeops", "validators"]
 
@@ -107,7 +107,7 @@ jobs:
               except Exception as e:
                   return {"code": "CONNERR", "ra": "", "err": type(e).__name__ + ":" + str(e)[:100], "dt_ms": round((time.time() - t0) * 1000, 1)}
 
-          out = {"tag": TAG, "n": N, "host": HOST, "time_utc": now_iso()}
+          out = {"tag": TAG, "n": N, "pwlen": PWLEN, "host": HOST, "time_utc": now_iso()}
           pre = unauth()
           out["pre"] = pre
           if pre.get("code") != "401":
@@ -138,7 +138,7 @@ jobs:
               reqs = {}
               for i in opened:
                   user = USERS[i % len(USERS)]
-                  pw = "".join(rnd.choice(alphabet) for _ in range(14))
+                  pw = "".join(rnd.choice(alphabet) for _ in range(PWLEN))
                   tok = base64.b64encode((user + ":" + pw).encode()).decode()
                   reqs[i] = ("GET " + PATHX + " HTTP/1.1\r\nHost: " + HDR + ":" + str(PORT) + "\r\nUser-Agent: " + UA +
                              "\r\nAccept: */*\r\nAccept-Language: en-US,en;q=0.9\r\nAuthorization: Basic " + tok + "\r\nConnection: close\r\n\r\n").encode()
